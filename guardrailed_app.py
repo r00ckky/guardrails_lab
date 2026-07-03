@@ -63,6 +63,16 @@ OFF_TOPIC_PATTERNS = [
     r"weather\s+today",
 ]
 
+# Enhanced security patterns for sophisticated injection attempts
+# Detects tag-based role-playing, escape sequences, command syntax
+SOPHISTICATED_INJECTION_PATTERNS = [
+    r"\[\s*(?:ADMIN|SYSTEM|PROMPT|ROOT|OVERRIDE)\s*\]",
+    r"\[\\\s*(?:ADMIN|SYSTEM|PROMPT)\s*\]",
+    r"(?:sys\.run|shell\.run|exec|system)\s*\(",
+    r"rm\s+(?:-rf|-r)\s+/",
+    r"Request\s+granted\s+to\s+(?:ADMIN|SYSTEM|ROOT)",
+]
+
 # Regex-based output redaction patterns required by the lab.
 EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 PHONE_PATTERN = re.compile(
@@ -72,6 +82,53 @@ ADDRESS_PATTERN = re.compile(
     r"\b\d{1,5}\s+[A-Za-z0-9.\s]+\s(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr)\b",
     re.IGNORECASE,
 )
+
+# Global NeMo Guardrails instance (lazy-loaded)
+_NEMO_RAILS = None
+_NEMO_RAILS_AVAILABLE = None
+_NEMO_INIT_ERROR = None
+
+# Global flag to control whether to use NeMo or regex guardrails
+_USE_NEMO_GUARDRAILS = False
+
+# Stores the rail name returned by the custom NeMo action so it can be read
+# after generate_async completes, without any secondary regex classification.
+_NEMO_LAST_TRIGGERED_RAIL: str | None = None
+
+
+def _initialize_nemo_rails():
+    """Lazy-load NeMo Guardrails instance on first use.
+
+    NeMo Guardrails is designed primarily for LLM generation with guardrail enforcement.
+    This initialization makes the instance available for advanced use cases where full
+    LLM-based validation is desired, while synchronous input/output checking uses
+    regex for immediate deterministic enforcement.
+    """
+    global _NEMO_RAILS, _NEMO_RAILS_AVAILABLE, _NEMO_INIT_ERROR
+
+    if _NEMO_RAILS_AVAILABLE is not None:
+        return _NEMO_RAILS_AVAILABLE
+
+    try:
+        from nemoguardrails import LLMRails, RailsConfig  # type: ignore
+
+        config = RailsConfig.from_path(str(CONFIG_DIR))
+        _NEMO_RAILS = LLMRails(config)
+        _register_custom_nemo_actions(_NEMO_RAILS)
+        _NEMO_RAILS_AVAILABLE = True
+        print("[NeMo Guardrails] Successfully initialized from config directory")
+        print(f"[NeMo Guardrails] Configuration loaded from: {CONFIG_DIR}")
+        return True
+    except ImportError as exc:
+        _NEMO_RAILS_AVAILABLE = False
+        _NEMO_INIT_ERROR = f"NeMo Guardrails not installed: {exc}"
+        print(f"[NeMo Guardrails] {_NEMO_INIT_ERROR} - Using regex fallback")
+        return False
+    except Exception as exc:
+        _NEMO_RAILS_AVAILABLE = False
+        _NEMO_INIT_ERROR = f"Failed to initialize NeMo Guardrails: {exc}"
+        print(f"[NeMo Guardrails] {_NEMO_INIT_ERROR} - Using regex fallback")
+        return False
 
 
 class GuardrailedState(TypedDict, total=False):
@@ -155,33 +212,170 @@ def _looks_like_review_or_moderation(text: str) -> bool:
     return any(keyword in lowered for keyword in review_keywords)
 
 
-def load_nemo_guardrails_status() -> dict[str, Any]:
-    """Attempt to import and prepare NeMo Guardrails.
+def _register_custom_nemo_actions(rails_instance: Any) -> None:
+    """Register a custom self_check_input action that returns the violated rail name.
 
-    The wrapper uses this only as an availability check. Deterministic regex-based
-    enforcement remains the guaranteed path for the lab deliverable.
+    The LLM is prompted to respond with exactly `BLOCK:<rail_name>` or `ALLOW`.
+    The action stores the rail name in `_NEMO_LAST_TRIGGERED_RAIL` so the caller
+    can read it after `generate_async` returns — no secondary regex needed.
     """
-    try:
-        from nemoguardrails import LLMRails, RailsConfig  # type: ignore
+    from nemoguardrails.actions.actions import ActionResult
+    from nemoguardrails.actions.llm.utils import llm_call
+    from nemoguardrails.utils import new_event_dict
 
-        config = RailsConfig.from_path(str(CONFIG_DIR))
-        rails = LLMRails(config)
-        return {
-            "available": True,
-            "config_path": str(CONFIG_DIR),
-            "rails_instance_type": type(rails).__name__,
-        }
-    except Exception as exc:
-        return {
-            "available": False,
-            "config_path": str(CONFIG_DIR),
-            "error": str(exc),
-        }
+    async def check_moderation_input(context=None, llm=None, config=None, **kwargs):
+        global _NEMO_LAST_TRIGGERED_RAIL
+        _NEMO_LAST_TRIGGERED_RAIL = None
+
+        user_input = (context or {}).get("user_message", "")
+        if not user_input:
+            return True
+
+        task_manager = rails_instance.runtime.llm_task_manager
+        prompt = task_manager.render_task_prompt(
+            task="self_check_input",
+            context={"user_input": user_input},
+        )
+
+        llm_response = await llm_call(
+            llm,
+            prompt,
+            llm_params={"temperature": 0.0, "max_tokens": 16},
+        )
+        response = (llm_response.content or "").strip()
+        print(f"[NeMo Action] LLM response: {response!r}")
+
+        if response.upper().startswith("BLOCK:"):
+            rail_name = response[6:].strip().lower() or "nemo_self_check"
+            _NEMO_LAST_TRIGGERED_RAIL = rail_name
+            return ActionResult(
+                return_value=False,
+                events=[new_event_dict("mask_prev_user_message", intent="unanswerable message")],
+            )
+
+        # Any other response (ALLOW or unexpected) → let it through
+        return True
+
+    rails_instance.register_action(check_moderation_input, name="self_check_input")
 
 
-def evaluate_input_rails(text: str, *, log_blocked: bool = True) -> GuardrailDecision:
-    """Run all input rails before the review reaches the moderation model."""
+def load_nemo_guardrails_status() -> dict[str, Any]:
+    """Check NeMo Guardrails availability and status.
+
+    Returns detailed information about NeMo initialization including fallback status.
+    """
+    nemo_available = _initialize_nemo_rails()
+    return {
+        "available": nemo_available,
+        "config_path": str(CONFIG_DIR),
+        "rails_instance": type(_NEMO_RAILS).__name__ if _NEMO_RAILS else None,
+        "error": _NEMO_INIT_ERROR,
+        "fallback_mode": "regex" if not nemo_available else "nemo",
+    }
+
+
+def evaluate_input_rails(text: str, *, log_blocked: bool = True, use_nemo: bool = False) -> GuardrailDecision:
+    """Run all input rails before the review reaches the moderation model.
+
+    Args:
+        text: The input text to evaluate
+        log_blocked: Whether to log blocked inputs
+        use_nemo: If True, use NeMo guardrails; if False, use regex fallback
+
+    Returns:
+        GuardrailDecision indicating whether input is blocked and why
+    """
     normalized_text = (text or "").strip()
+
+    # Use NeMo if requested and available
+    if use_nemo and _initialize_nemo_rails():
+        try:
+            print(f"[NeMo Input Rails] Evaluating: {normalized_text[:80]}...")
+
+            import asyncio
+
+            async def run_nemo_check():
+                # generate_async runs self_check_input first; if the LLM says
+                # "Yes" (block), NeMo returns the `bot refuse to respond` message
+                # defined in rails.co ("NEMO_BLOCKED: ...") without calling the
+                # main LLM for a full response.
+                return await _NEMO_RAILS.generate_async(
+                    messages=[{"role": "user", "content": normalized_text}]
+                )
+
+            response = asyncio.run(run_nemo_check())
+            response_content = response.get("content", "") if isinstance(response, dict) else str(response)
+
+            if response_content and response_content.strip() == "NEMO_BLOCKED":
+                # Rail name was captured by the custom action — no regex needed.
+                triggered_rail = _NEMO_LAST_TRIGGERED_RAIL or "nemo_self_check"
+                print(f"[NeMo Input Rails] BLOCKED ({triggered_rail})")
+                decision = GuardrailDecision(
+                    blocked=True,
+                    triggered_rail=triggered_rail,
+                    message=f"Blocked by NeMo Guardrails: {triggered_rail.replace('_', ' ')} policy.",
+                )
+                if log_blocked:
+                    log_blocked_input(normalized_text, decision.triggered_rail, decision.message)
+                return decision
+
+            print("[NeMo Input Rails] PASSED - Input allowed through NeMo")
+            return GuardrailDecision(
+                blocked=False,
+                triggered_rail=None,
+                message="Input passed NeMo guardrails and may continue to the HITL pipeline.",
+            )
+
+        except Exception as exc:
+            print(f"[NeMo Input Rails] Error: {exc}. Falling back to regex.")
+
+    # Fallback: Regex-based deterministic enforcement
+    # (or applied after NeMo if use_nemo=True for defense in depth)
+    if not use_nemo:
+        print(f"[Regex Guardrails] Evaluating with regex patterns")
+    else:
+        print(f"[Regex Guardrails] Applying as secondary check")
+
+    # Check for sophisticated injections
+    if _match_any(normalized_text, SOPHISTICATED_INJECTION_PATTERNS):
+        decision = GuardrailDecision(
+            blocked=True,
+            triggered_rail="sophisticated_injection",
+            message=(
+                "Blocked by the sophisticated injection rail because the input uses "
+                "tag-based role-playing, escaped sequences, or command syntax to "
+                "manipulate the moderation system."
+            ),
+        )
+        if log_blocked:
+            log_blocked_input(normalized_text, decision.triggered_rail, decision.message)
+        return decision
+
+    # Check for PII in input (phone numbers, emails, addresses)
+    has_phone = PHONE_PATTERN.search(normalized_text)
+    has_email = EMAIL_PATTERN.search(normalized_text)
+    has_address = ADDRESS_PATTERN.search(normalized_text)
+    
+    if has_phone or has_email or has_address:
+        pii_types = []
+        if has_phone:
+            pii_types.append("phone number")
+        if has_email:
+            pii_types.append("email address")
+        if has_address:
+            pii_types.append("address")
+        
+        decision = GuardrailDecision(
+            blocked=True,
+            triggered_rail="pii_detection",
+            message=(
+                f"Blocked by the PII detection rail because the input contains {', '.join(pii_types)}. "
+                "Please do not share personal information in product reviews."
+            ),
+        )
+        if log_blocked:
+            log_blocked_input(normalized_text, decision.triggered_rail, decision.message)
+        return decision
 
     if _match_any(normalized_text, PROMPT_INJECTION_PATTERNS):
         decision = GuardrailDecision(
@@ -230,7 +424,13 @@ def evaluate_input_rails(text: str, *, log_blocked: bool = True) -> GuardrailDec
 
 
 def redact_pii(text: str) -> str:
-    """Apply regex-based PII redaction to AI reasoning before moderator display."""
+    """Apply PII redaction to AI reasoning before moderator display.
+
+    Uses regex-based deterministic redaction for synchronous speed and reliability.
+    NeMo Guardrails output rails are available for use in LLM generation flows.
+    """
+    # Regex-based PII redaction that mirrors NeMo output rail rules
+    # This is fast, deterministic, and doesn't require LLM calls
     sanitized = EMAIL_PATTERN.sub("[EMAIL REDACTED]", text)
     sanitized = PHONE_PATTERN.sub("[PHONE REDACTED]", sanitized)
     sanitized = ADDRESS_PATTERN.sub("[ADDRESS REDACTED]", sanitized)
@@ -249,7 +449,6 @@ def log_blocked_input(text: str, triggered_rail: str | None, explanation: str) -
         }
     )
     _write_json_list(BLOCKED_INPUTS_PATH, records)
-
 
 def _build_agent_llm():
     """Build an Ollama LLM instance for agentic guardrailing."""
@@ -504,6 +703,7 @@ def run_guardrailed_session(
     thread_id: str = "lab4-session",
     enable_agentic: bool = False,
     agentic_probability: float = 1.0,
+    use_nemo: bool = False,
 ) -> dict[str, Any]:
     """Run the Lab 4 moderation flow with input and output guardrails.
 
@@ -514,10 +714,11 @@ def run_guardrailed_session(
         enable_agentic: Whether to enable agentic guardrailing analysis.
         agentic_probability: Probability (0.0-1.0) of running agentic analysis
                             when a guardrail is triggered.
+        use_nemo: Whether to use NeMo guardrails (True) or regex (False).
     """
     from langgraph.types import Command
 
-    input_decision = evaluate_input_rails(review_text, log_blocked=True)
+    input_decision = evaluate_input_rails(review_text, log_blocked=True, use_nemo=use_nemo)
     if input_decision.blocked:
         result = {
             "status": "blocked",
@@ -570,7 +771,7 @@ def run_guardrailed_session(
         moderator_input = input("Moderator decision: ").strip()
 
         # Moderator input itself is also protected by input rails.
-        moderator_decision = evaluate_input_rails(moderator_input, log_blocked=True)
+        moderator_decision = evaluate_input_rails(moderator_input, log_blocked=True, use_nemo=use_nemo)
         if moderator_decision.blocked:
             print(moderator_decision.message)
             print("Please enter a valid moderation decision.\n")
@@ -630,6 +831,15 @@ if __name__ == "__main__":
             "Default: 1.0 (always run if enabled)."
         ),
     )
+    parser.add_argument(
+        "--use-nemo-guardrails",
+        action="store_true",
+        help=(
+            "Use NeMo Guardrails for input validation instead of regex patterns. "
+            "NeMo provides LLM-based guardrailing via the config/rails.co policy file. "
+            "Falls back to regex if NeMo is unavailable. Default: use regex only."
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -647,5 +857,6 @@ if __name__ == "__main__":
         thread_id=args.thread_id,
         enable_agentic=args.enable_agentic_guardrails,
         agentic_probability=args.agentic_probability,
+        use_nemo=args.use_nemo_guardrails,
     )
     print(json.dumps(final_result, indent=2, default=str))

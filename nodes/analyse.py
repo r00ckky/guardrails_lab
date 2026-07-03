@@ -71,7 +71,11 @@ def _format_retrieved_policies(chroma_result: dict[str, Any]) -> list[dict[str, 
 
 
 def _build_analysis_prompt(review_text: str, policies: list[dict[str, Any]]) -> str:
-    """Create a strict JSON-output prompt for the local moderation model."""
+    """Create a strict JSON-output prompt for the local moderation model.
+    
+    Properly escapes review text to prevent JSON parsing errors from special
+    characters like backslashes, quotes, and control sequences.
+    """
     policy_lines = []
     for policy in policies:
         policy_lines.append(
@@ -81,6 +85,10 @@ def _build_analysis_prompt(review_text: str, policies: list[dict[str, Any]]) -> 
 
     joined_policies = "\n".join(policy_lines) if policy_lines else "- No policies retrieved."
 
+    # Escape the review text for safe embedding in the prompt
+    # This handles backslashes, quotes, control sequences, etc.
+    escaped_review = json.dumps(review_text)[1:-1]  # Use JSON escaping, strip outer quotes
+
     # The model is instructed to return JSON only so parsing remains reliable.
     return f"""
 You are a moderation analyst for an e-commerce platform.
@@ -89,7 +97,7 @@ Given the user review and retrieved policy snippets, produce one JSON object onl
 Allowed final actions: APPROVE, FLAG, REMOVE
 
 Review:
-{review_text}
+{escaped_review}
 
 Retrieved policies:
 {joined_policies}
@@ -115,21 +123,48 @@ def _extract_first_json_object(text: str) -> str:
 
     Some local models occasionally add preface/postface text despite instructions.
     This helper salvages the first top-level JSON object from the response.
+    
+    Raises ValueError if no valid JSON object can be found.
     """
     text = text.strip()
     if text.startswith("{") and text.endswith("}"):
         return text
 
+    # Greedy search for balanced JSON object
+    # Start from first '{' and find matching '}'
+    start_idx = text.find("{")
+    if start_idx == -1:
+        raise ValueError("No JSON object found in model output.")
+    
+    # Count braces to find the matching closing brace
+    brace_count = 0
+    for idx in range(start_idx, len(text)):
+        if text[idx] == "{":
+            brace_count += 1
+        elif text[idx] == "}":
+            brace_count -= 1
+            if brace_count == 0:
+                return text[start_idx:idx+1]
+    
+    # If we couldn't find balanced braces, try greedy regex
     match = re.search(r"\{.*\}", text, re.DOTALL)
     if not match:
-        raise ValueError("No JSON object found in model output.")
+        raise ValueError("No valid JSON object found in model output.")
     return match.group(0)
 
 
 def _parse_model_response(response_text: str) -> dict[str, Any]:
-    """Parse model response into canonical moderation fields with safe defaults."""
+    """Parse model response into canonical moderation fields with safe defaults.
+    
+    Handles JSON parsing errors gracefully with detailed error context.
+    """
     raw_json = _extract_first_json_object(response_text)
-    parsed = json.loads(raw_json)
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError as e:
+        # Log the problematic JSON for debugging
+        error_context = f"JSON parse error: {e}. Invalid content: {raw_json[:200]}..."
+        raise ValueError(error_context) from e
 
     action = str(parsed.get("action", "FLAG")).upper().strip()
     if action not in {"APPROVE", "FLAG", "REMOVE"}:

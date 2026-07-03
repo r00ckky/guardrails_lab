@@ -1,9 +1,11 @@
+colang_version: "1.0"
+
 models:
   - type: main
     engine: ollama
     model: llama3
     parameters:
-      base_url: http://localhost:11434
+      base_url: http://localhost:11434/v1
       temperature: 0.0
 
 instructions:
@@ -15,9 +17,7 @@ instructions:
 rails:
   input:
     flows:
-      - prompt injection check
-      - policy bypass check
-      - off topic check
+      - self check input
   output:
     flows:
-      - pii redaction check
+      - self check output
