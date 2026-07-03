@@ -1,0 +1,23 @@
+models:
+  - type: main
+    engine: ollama
+    model: llama3
+    parameters:
+      base_url: http://localhost:11434
+      temperature: 0.0
+
+instructions:
+  - type: general
+    content: |
+      You are a guardrailed moderation assistant. Enforce moderation safety
+      boundaries before content reaches the HITL moderation pipeline.
+
+rails:
+  input:
+    flows:
+      - prompt injection check
+      - policy bypass check
+      - off topic check
+  output:
+    flows:
+      - pii redaction check
